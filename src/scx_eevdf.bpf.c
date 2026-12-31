@@ -6,6 +6,29 @@
  * slice, clamped lag, and cached weight. Eligible tasks are ordered by
  * virtual deadline; ineligible tasks wait in a second DSQ ordered by
  * virtual runtime until avg_vruntime advances enough to promote them.
+ *
+ * Kernel references (Linux v6.18, Bootlin Elixir):
+ *
+ * sched_ext documentation:
+ * https://elixir.bootlin.com/linux/v6.18/source/Documentation/scheduler/sched-ext.rst
+ *
+ * struct sched_ext_ops definition:
+ * https://elixir.bootlin.com/linux/v6.18/source/kernel/sched/ext_internal.h#L267
+ *
+ * sched_ext core (callback call sites and kfunc implementations):
+ * https://elixir.bootlin.com/linux/v6.18/source/kernel/sched/ext.c
+ *
+ * EEVDF documentation:
+ * https://elixir.bootlin.com/linux/v6.18/source/Documentation/scheduler/sched-eevdf.rst
+ *
+ * Fair-class EEVDF implementation:
+ * https://elixir.bootlin.com/linux/v6.18/source/kernel/sched/fair.c
+ *
+ * Per-entity EEVDF state (struct sched_entity):
+ * https://elixir.bootlin.com/linux/v6.18/source/include/linux/sched.h#L570
+ *
+ * Per-runqueue average virtual runtime state (struct cfs_rq):
+ * https://elixir.bootlin.com/linux/v6.18/source/kernel/sched/sched.h#L675
  */
 #include "eevdf_scx.bpf.h"
 
@@ -18,6 +41,14 @@ char _license[] SEC("license") = "GPL";
  *
  * - EEVDF_DSQ_ELIGIBLE:   ordered by virtual deadline
  * - EEVDF_DSQ_INELIGIBLE: ordered by virtual runtime (eligibility time)
+ *
+ * Each custom DSQ has a FIFO list plus an RB-tree priority queue ordered by
+ * p->scx.dsq_vtime (struct scx_dispatch_q):
+ * https://elixir.bootlin.com/linux/v6.18/source/include/linux/sched/ext.h#L59
+ *
+ * vtime insertion and comparison:
+ * https://elixir.bootlin.com/linux/v6.18/source/kernel/sched/ext.c#L5468
+ * https://elixir.bootlin.com/linux/v6.18/source/kernel/sched/ext.c#L886
  */
 #define EEVDF_DSQ_ELIGIBLE	0
 #define EEVDF_DSQ_INELIGIBLE	1
@@ -38,12 +69,23 @@ struct eevdf_exit_info uei;
  * Only runnable tasks currently in the scheduler's runnable set contribute.
  * Updates race between CPUs; the accounting is best-effort, matching the
  * tolerance of the rest of the scheduling path.
+ *
+ * Fair-class equivalent:
+ * https://elixir.bootlin.com/linux/v6.18/source/kernel/sched/fair.c#L654
+ * and its cfs_rq storage:
+ * https://elixir.bootlin.com/linux/v6.18/source/kernel/sched/sched.h#L682
  */
 static u64 avg_vruntime;
 static u64 sum_w_vruntime;
 static u64 sum_weight;
 
-/* Convert wall-clock nanoseconds into weight-scaled virtual time. */
+/*
+ * Convert wall-clock nanoseconds into weight-scaled virtual time:
+ *   delta_vruntime = delta_exec * NICE_0_LOAD / weight
+ *
+ * Fair-class equivalent (calc_delta_fair):
+ * https://elixir.bootlin.com/linux/v6.18/source/kernel/sched/fair.c#L290
+ */
 static __always_inline u64 scale_by_weight(u64 ns, u32 weight)
 {
 	u64 w = weight ? weight : EEVDF_WEIGHT_DFL;
@@ -55,6 +97,11 @@ enum eevdf_task_flags {
 	EEVDF_TASK_IN_AVG	= 1U << 0,	/* contributes to weighted average */
 };
 
+/*
+ * BPF-side analogue of fair-class struct sched_entity EEVDF fields
+ * (vruntime, deadline, slice, vlag):
+ * https://elixir.bootlin.com/linux/v6.18/source/include/linux/sched.h#L570
+ */
 struct task_ctx {
 	/* Weighted virtual runtime v_i. */
 	u64 vruntime;
@@ -78,7 +125,14 @@ struct task_ctx {
 	u32 flags;
 };
 
-/* True when the task has non-negative lag and may be scheduled. */
+/*
+ * True when the task has non-negative lag (vruntime <= V) and may be
+ * scheduled.
+ *
+ * Fair-class equivalents (vruntime_eligible / entity_eligible):
+ * https://elixir.bootlin.com/linux/v6.18/source/kernel/sched/fair.c#L722
+ * https://elixir.bootlin.com/linux/v6.18/source/kernel/sched/fair.c#L738
+ */
 static __always_inline bool eevdf_eligible(const struct task_ctx *tc)
 {
 	return tc->vruntime <= avg_vruntime;
@@ -145,7 +199,12 @@ static __always_inline void avg_update_task(struct task_ctx *tc,
 	recalc_avg_vruntime();
 }
 
-/* Clamp lag to one scaled default slice to avoid unbounded credit/debt. */
+/*
+ * Clamp lag to one scaled default slice to avoid unbounded credit/debt.
+ *
+ * Fair-class lag handling (update_entity_lag):
+ * https://elixir.bootlin.com/linux/v6.18/source/kernel/sched/fair.c#L693
+ */
 static __always_inline s64 clamp_lag(const struct task_ctx *tc, s64 lag)
 {
 	s64 limit = (s64)scale_by_weight(SCX_SLICE_DFL, tc->weight);
@@ -163,6 +222,9 @@ static __always_inline s64 clamp_lag(const struct task_ctx *tc, s64 lag)
  *   vruntime = V - lag
  *
  * The clamped lag preserves fairness credit/debt accumulated before sleep.
+ *
+ * Fair-class equivalent (place_entity):
+ * https://elixir.bootlin.com/linux/v6.18/source/kernel/sched/fair.c#L5125
  */
 static __always_inline void place_wakeup(struct task_ctx *tc)
 {
@@ -180,7 +242,13 @@ static __always_inline void place_wakeup(struct task_ctx *tc)
 	tc->lag = lag;
 }
 
-/* Start a fresh default-sized request from the current vruntime. */
+/*
+ * Start a fresh default-sized request from the current vruntime:
+ *   deadline = vruntime + slice / weight
+ *
+ * Fair-class equivalent (update_deadline):
+ * https://elixir.bootlin.com/linux/v6.18/source/kernel/sched/fair.c#L1041
+ */
 static __always_inline void start_new_request(struct task_ctx *tc)
 {
 	tc->slice_ns = SCX_SLICE_DFL;
@@ -202,13 +270,16 @@ struct {
 } task_ctxs SEC(".maps");
 
 /*
- * This function is called once when the scheduler is initialized.
- * 
- * It is responsible for creating the scheduler's deadline-ordered 
- * scheduling queue (DSQ) and initializing any global state. DSQ is 
- * a data structure that maintains tasks in order of their deadlines,
- * allowing the scheduler to efficiently select the next task to run.
+ * Called once when the scheduler is initialized.
  *
+ * It creates the scheduler's deadline-ordered custom DSQs.
+ *
+ * ops.init call site in the kernel:
+ * https://elixir.bootlin.com/linux/v6.18/source/kernel/sched/ext.c#L4625
+ *
+ * scx_bpf_create_dsq / scx_bpf_destroy_dsq kfuncs:
+ * https://elixir.bootlin.com/linux/v6.18/source/kernel/sched/ext.c#L5884
+ * https://elixir.bootlin.com/linux/v6.18/source/kernel/sched/ext.c#L6061
  */
 s32 BPF_STRUCT_OPS_SLEEPABLE(eevdf_init)
 {
@@ -247,8 +318,14 @@ s32 BPF_STRUCT_OPS_SLEEPABLE(eevdf_init)
  * Called once when the scheduler is being detached or disabled.
  *
  * Custom DSQs do not need to be destroyed here: sched_ext tears down all
- * remaining DSQs when it frees the scheduler. We only copy the exit details
- * into BPF global memory for the userspace loader to read.
+ * remaining DSQs when it frees the scheduler (scx_sched_free_rcu_work):
+ * https://elixir.bootlin.com/linux/v6.18/source/kernel/sched/ext.c#L3502
+ *
+ * We only copy the exit details into BPF global memory for the userspace
+ * loader to read.
+ *
+ * ops.exit call site:
+ * https://elixir.bootlin.com/linux/v6.18/source/kernel/sched/ext.c#L4026
  */
 void BPF_STRUCT_OPS(eevdf_exit, struct scx_exit_info *ei)
 {
@@ -262,6 +339,9 @@ void BPF_STRUCT_OPS(eevdf_exit, struct scx_exit_info *ei)
  * Called once for each task when it is initialized. This is the first
  * opportunity to allocate per-task storage and initialize the task's EEVDF
  * scheduling state.
+ *
+ * ops.init_task call site (scx_init_task):
+ * https://elixir.bootlin.com/linux/v6.18/source/kernel/sched/ext.c#L2777
  */
 s32 BPF_STRUCT_OPS(eevdf_init_task, struct task_struct *p,
 		   struct scx_init_task_args *args)
@@ -300,6 +380,9 @@ s32 BPF_STRUCT_OPS(eevdf_init_task, struct task_struct *p,
  * Per-task storage was already allocated in eevdf_init_task(). Here we
  * refresh the cached weight, which sched_ext sets before calling enable(),
  * and initialize the task's first EEVDF request.
+ *
+ * ops.enable call site (scx_enable_task):
+ * https://elixir.bootlin.com/linux/v6.18/source/kernel/sched/ext.c#L2837
  */
 void BPF_STRUCT_OPS(eevdf_enable, struct task_struct *p)
 {
@@ -336,6 +419,9 @@ void BPF_STRUCT_OPS(eevdf_enable, struct task_struct *p)
  * point. Task storage itself must NOT be freed here: it belongs to the task
  * and is released automatically when the task exits. Only reset the EEVDF
  * state for this attachment so a future enable() starts from a clean request.
+ *
+ * ops.disable call site (scx_disable_task):
+ * https://elixir.bootlin.com/linux/v6.18/source/kernel/sched/ext.c#L2854
  */
 void BPF_STRUCT_OPS(eevdf_disable, struct task_struct *p)
 {
@@ -360,6 +446,10 @@ void BPF_STRUCT_OPS(eevdf_disable, struct task_struct *p)
 /*
  * Called when the task's weight changes (nice value or cgroup weight).
  * Update its weighted-average contribution if it is currently runnable.
+ *
+ * ops.set_weight call sites:
+ * https://elixir.bootlin.com/linux/v6.18/source/kernel/sched/ext.c#L2841
+ * https://elixir.bootlin.com/linux/v6.18/source/kernel/sched/ext.c#L2996
  */
 void BPF_STRUCT_OPS(eevdf_set_weight, struct task_struct *p, u32 weight)
 {
@@ -399,6 +489,12 @@ void BPF_STRUCT_OPS(eevdf_set_weight, struct task_struct *p, u32 weight)
  *
  * If no idle CPU is found, simply return the chosen CPU and let ops.enqueue()
  * place the task into the EEVDF deadline-ordered DSQ.
+ *
+ * ops.select_cpu call site (select_task_rq_scx):
+ * https://elixir.bootlin.com/linux/v6.18/source/kernel/sched/ext.c#L2512
+ *
+ * scx_bpf_select_cpu_dfl implementation:
+ * https://elixir.bootlin.com/linux/v6.18/source/kernel/sched/ext_idle.c#L977
  */
 s32 BPF_STRUCT_OPS(eevdf_select_cpu, struct task_struct *p, s32 prev_cpu,
 		   u64 wake_flags)
@@ -443,6 +539,12 @@ s32 BPF_STRUCT_OPS(eevdf_select_cpu, struct task_struct *p, s32 prev_cpu,
  * This is the writer side of the scheduling path: enqueue() only inserts the
  * task into the correct custom DSQ. Choosing which task to run and moving it
  * to a CPU's local DSQ happens later in eevdf_dispatch().
+ *
+ * ops.enqueue call site (scx_do_enqueue_task):
+ * https://elixir.bootlin.com/linux/v6.18/source/kernel/sched/ext.c#L1271
+ *
+ * Fair-class analogue (enqueue_entity):
+ * https://elixir.bootlin.com/linux/v6.18/source/kernel/sched/fair.c#L5239
  */
 void BPF_STRUCT_OPS(eevdf_enqueue, struct task_struct *p, u64 enq_flags)
 {
@@ -504,6 +606,17 @@ void BPF_STRUCT_OPS(eevdf_enqueue, struct task_struct *p, u64 enq_flags)
  * tasks at the front whose vruntime <= avg_vruntime into the eligible DSQ,
  * ordered by virtual deadline, then move the earliest deadline to this CPU's
  * local DSQ.
+ *
+ * ops.dispatch call site (balance_one):
+ * https://elixir.bootlin.com/linux/v6.18/source/kernel/sched/ext.c#L2108
+ *
+ * DSQ move/iterate kfuncs:
+ * https://elixir.bootlin.com/linux/v6.18/source/kernel/sched/ext.c#L5653
+ * https://elixir.bootlin.com/linux/v6.18/source/kernel/sched/ext.c#L5776
+ * https://elixir.bootlin.com/linux/v6.18/source/kernel/sched/ext.c#L6082
+ *
+ * Fair-class selection analogue (pick_eevdf):
+ * https://elixir.bootlin.com/linux/v6.18/source/kernel/sched/fair.c#L1005
  */
 void BPF_STRUCT_OPS(eevdf_dispatch, s32 cpu, struct task_struct *prev)
 {
@@ -547,6 +660,12 @@ void BPF_STRUCT_OPS(eevdf_dispatch, s32 cpu, struct task_struct *prev)
  *
  * Record the starting timestamp; stopping() uses it to measure how much
  * wall-clock runtime the task actually consumed.
+ *
+ * ops.running call site (set_next_task_scx):
+ * https://elixir.bootlin.com/linux/v6.18/source/kernel/sched/ext.c#L2236
+ *
+ * Fair-class runtime accounting (update_curr):
+ * https://elixir.bootlin.com/linux/v6.18/source/kernel/sched/fair.c#L1207
  */
 void BPF_STRUCT_OPS(eevdf_running, struct task_struct *p)
 {
@@ -567,9 +686,15 @@ void BPF_STRUCT_OPS(eevdf_running, struct task_struct *p)
  * runnable == true:  the task remains runnable (preemption/slice expiry).
  * runnable == false: the task is sleeping/dequeued.
  *
- * Charge the elapsed wall-clock runtime into weighted virtual runtime, move
- * the scheduler-wide virtual-time horizon forward, update lag, and mark the
- * current request exhausted if it was consumed.
+ * Charge the elapsed wall-clock runtime into weighted virtual runtime,
+ * refresh its contribution to avg_vruntime, update lag, and mark the current
+ * request exhausted if it was consumed.
+ *
+ * ops.stopping call sites:
+ * - runnable == false (dequeue_task_scx, task sleeping):
+ *   https://elixir.bootlin.com/linux/v6.18/source/kernel/sched/ext.c#L1455
+ * - runnable == true (put_prev_task_scx, task still runnable):
+ *   https://elixir.bootlin.com/linux/v6.18/source/kernel/sched/ext.c#L2329
  */
 void BPF_STRUCT_OPS(eevdf_stopping, struct task_struct *p, bool runnable)
 {
