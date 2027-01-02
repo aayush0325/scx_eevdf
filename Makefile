@@ -28,7 +28,7 @@ USER_INCLUDES := -I$(OUT) -Iinclude
 
 .PHONY: all clean vmlinux vmlinux.h
 
-all: $(OUT)/scx_eevdf
+all: $(OUT)/scx_eevdf compile_commands.json
 
 # Generate include/vmlinux.h from the running kernel's BTF.
 vmlinux: include/vmlinux.h
@@ -56,6 +56,17 @@ $(OUT)/scx_eevdf: src/scx_eevdf.c include/eevdf_exit.h \
 	$(CC) $(USER_CFLAGS) $(USER_INCLUDES) $(LIBBPF_CFLAGS) \
 		$< $(LIBBPF_LIBS) -o $@
 
+# Keep clangd's compilation database in sync with the actual build flags.
+compile_commands.json: Makefile include/vmlinux.h $(OUT)/scx_eevdf.skel.h | $(OUT)
+	@compat=""; \
+	if ! grep -q 'struct sched_ext_ops {' include/vmlinux.h; then \
+		compat="-DSCX_EEVDF_COMPAT"; \
+	fi; \
+	python3 -c 'import json, sys; d, out, clang, arch, compat, bpf_flags, bpf_inc, libbpf_cflags, cc, user_flags, user_inc, libbpf_libs = sys.argv[1:]; bpf = [clang, "-target", "bpf", f"-D__TARGET_ARCH_{arch}"] + compat.split() + bpf_flags.split() + bpf_inc.split() + libbpf_cflags.split() + ["-c", "src/scx_eevdf.bpf.c", "-o", f"{out}/scx_eevdf.bpf.o"]; user = [cc] + user_flags.split() + user_inc.split() + libbpf_cflags.split() + ["src/scx_eevdf.c"] + libbpf_libs.split() + ["-o", f"{out}/scx_eevdf"]; cmds = [{"directory": d, "file": "src/scx_eevdf.bpf.c", "arguments": bpf, "output": f"{out}/scx_eevdf.bpf.o"}, {"directory": d, "file": "src/scx_eevdf.c", "arguments": user, "output": f"{out}/scx_eevdf"}]; open("compile_commands.json", "w").write(json.dumps(cmds, indent=2) + "\n")' \
+		"$(CURDIR)" "$(OUT)" "$(CLANG)" "$(ARCH)" "$$compat" \
+		"$(BPF_CFLAGS)" "$(BPF_INCLUDES)" "$(LIBBPF_CFLAGS)" \
+		"$(CC)" "$(USER_CFLAGS)" "$(USER_INCLUDES)" "$(LIBBPF_LIBS)"
+
 clean:
-	rm -f include/vmlinux.h
+	rm -f include/vmlinux.h compile_commands.json
 	rm -rf $(OUT)
